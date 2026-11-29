@@ -85,20 +85,6 @@ io.on("connection", (socket) => {
     }
   });
 
-  // Raw keystrokes for a VM's guest tty. The Minecraft path sends whole lines
-  // and lets the JVM parse them; a serial console has no line protocol, so
-  // control characters, arrow keys and Tab must reach the guest intact.
-  socket.on("server:keys", async ({ serverId, data }: any) => {
-    if (!(await canAccess(user, serverId))) return;
-    try {
-      const { vmConsoleInput } = await import("./src/server/services/runtime");
-      const ok = await vmConsoleInput(serverId, String(data || ""));
-      if (!ok) socket.emit("server:error", { message: "The guest console is not attached yet." });
-    } catch (err: any) {
-      socket.emit("server:error", { message: err.message });
-    }
-  });
-
   socket.on("stats:subscribe", () => socket.join("stats"));
 });
 
@@ -149,6 +135,35 @@ app.use("/api/api-keys", apiKeyRoutes);
 app.use("/api/admin", adminRoutes);
 app.use("/api/system", systemRoutes);
 
+// ---------------------------------------------------------------------------
+// Error handler
+// ---------------------------------------------------------------------------
+// Without this, any thrown error — including a multer field mismatch — escaped
+// as Express's default HTML "Internal Server Error" page, so the UI could only
+// report "Request failed (500)". A JSON body with a real message is what makes a
+// failure diagnosable from the toast.
+app.use((err: any, req: any, res: any, _next: any) => {
+  if (res.headersSent) return;
+  const isMulter = err?.name === "MulterError";
+  const status = isMulter ? 400 : Number(err?.status || err?.statusCode) || 500;
+
+  let message = err?.message || "Something went wrong";
+  if (isMulter) {
+    message =
+      err.code === "LIMIT_FILE_SIZE"
+        ? "That image is too large. The limit is 200 MB."
+        : err.field
+          ? `Unexpected upload field "${err.field}".`
+          : `Upload rejected (${err.code}).`;
+  }
+
+  if (req?.path?.startsWith("/api") || req?.originalUrl?.startsWith("/api")) {
+    res.status(status).json({ error: message });
+    return;
+  }
+  res.status(status).type("text/plain").send(message);
+});
+
 // Settings drive the entire visual identity of the panel, so a stale copy is not
 // a performance win — it is the bug where a saved theme or panel name appears to
 // be ignored. Express would otherwise emit an ETag and answer a browser's
@@ -173,15 +188,6 @@ app.get("/downloads/zkdaemon.zip", (req, res) => {
       .send("The daemon package has not been built. Run `npm run build:daemon`.");
   }
   res.download(file, "zkdaemon.zip");
-});
-
-// The VM host setup script, served so an operator never has to clone the repo
-// just to install QEMU.
-app.get("/downloads/vm-setup.sh", (_req, res) => {
-  const file = path.join(process.cwd(), "scripts", "vm-setup.sh");
-  if (!fs.existsSync(file)) return res.status(404).type("text/plain").send("vm-setup.sh is missing from this build.");
-  res.setHeader("Content-Type", "text/x-shellscript; charset=utf-8");
-  res.sendFile(file);
 });
 
 app.get("/api/daemon/version", (_req, res) => {
@@ -266,6 +272,12 @@ async function attachFrontend() {
     // a .zip/.tar.gz name, which leaves the operator with a corrupt archive.
     app.get("/downloads/*", (_req, res) => {
       res.status(404).type("text/plain").send("That download does not exist on this panel.");
+    });
+    // Unknown /api paths must not fall through to the SPA either: a client
+    // asking a removed endpoint would get a 200 with an HTML page and try to
+    // parse it as JSON.
+    app.all("/api/*", (_req, res) => {
+      res.status(404).json({ error: "No such API endpoint" });
     });
     app.get("*", (_req, res) => res.sendFile(path.join(dist, "index.html")));
   }
